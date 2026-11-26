@@ -1,0 +1,6 @@
+{
+  "name": "FolioMark — PDF para Markdown no Google Drive",
+  "description": "Converta arquivos PDF diretamente do seu Google Drive em documentos Markdown estruturados e salve cópias nas suas pastas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
