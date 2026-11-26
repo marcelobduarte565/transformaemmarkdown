@@ -109,3 +109,61 @@ test('extractMarkdownFromPdfPages ignores synthetic whitespace spacer items when
   assert.match(md, /\| Turma \| Participantes \|\n\| --- \| --- \|\n\| Turma A \| 32 \|/);
 });
 
+
+const opts = { preserveTables: true, extractCodeAndMath: true, includeFrontmatter: false };
+
+test('two-column pages are read left column first, with full-width title on top and no fake tables', () => {
+  const items: RawPdfPage['items'] = [
+    { str: 'Paisagem urbana e ensino de Geografia', x: 72, y: 780, width: 450, height: 20 },
+  ];
+  for (let n = 0; n < 8; n += 1) {
+    const y = 740 - n * 14;
+    items.push({ str: `Esquerda linha ${n} com texto corrido do artigo`, x: 72, y, width: 210, height: 10 });
+    items.push({ str: `Direita linha ${n} com texto corrido do artigo`, x: 310, y, width: 210, height: 10 });
+  }
+
+  const md = extractMarkdownFromPdfPages([{ pageNumber: 1, items }], 'artigo.pdf', opts);
+
+  assert.match(md, /^# Paisagem urbana e ensino de Geografia/);
+  assert.doesNotMatch(md, /\| --- \|/);
+  const lastLeft = md.indexOf('Esquerda linha 7');
+  const firstRight = md.indexOf('Direita linha 0');
+  assert.ok(lastLeft > 0 && firstRight > lastLeft, 'coluna esquerda inteira antes da direita');
+});
+
+test('tables with close columns keep one value per cell and the same column count in every row', () => {
+  const row = (y: number, a: string, b: string, c: string) => [
+    { str: a, x: 72, y, width: a.length * 5, height: 10 },
+    { str: b, x: 160, y, width: b.length * 5, height: 10 },
+    { str: c, x: 222, y, width: c.length * 5, height: 10 },
+  ];
+  const items = [
+    ...row(700, 'Bairro', 'População', 'Área (km²)'),
+    ...row(686, 'Rubem Berta', '87.367', '8,6'),
+    ...row(672, 'Restinga', '60.729', '38,6'),
+    ...row(658, 'Centro Histórico', '39.154', '2,3'),
+  ];
+
+  const md = extractMarkdownFromPdfPages([{ pageNumber: 1, items }], 'bairros.pdf', opts);
+
+  assert.match(
+    md,
+    /\| Bairro \| População \| Área \(km²\) \|\n\| --- \| --- \| --- \|\n\| Rubem Berta \| 87\.367 \| 8,6 \|\n\| Restinga \| 60\.729 \| 38,6 \|\n\| Centro Histórico \| 39\.154 \| 2,3 \|/
+  );
+});
+
+test('stretched justified lines with evenly spaced words are not turned into tables', () => {
+  const words = (y: number, list: string[]) =>
+    list.map((w, k) => ({ str: w, x: 72 + k * 50, y, width: 40, height: 10 }));
+  const items = [
+    { str: 'A leitura da paisagem mostrou-se potente para', x: 72, y: 700, width: 240, height: 10 },
+    ...words(686, ['articular', 'escala', 'local', 'global', 'exigiu']),
+    ...words(672, ['mediação', 'docente', 'constante', 'para', 'evitar']),
+    { str: 'descrições meramente visuais.', x: 72, y: 658, width: 150, height: 10 },
+  ];
+
+  const md = extractMarkdownFromPdfPages([{ pageNumber: 1, items }], 'texto.pdf', opts);
+
+  assert.doesNotMatch(md, /\|/);
+  assert.match(md, /potente para articular escala local global exigiu mediação/);
+});

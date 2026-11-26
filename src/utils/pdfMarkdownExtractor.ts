@@ -16,14 +16,160 @@ export interface RawPdfPage {
   styles?: Record<string, { fontFamily?: string }>;
 }
 
+interface LineSegment {
+  text: string;
+  x0: number;
+  x1: number;
+}
+
 interface ReconstructedLine {
   y: number;
   xStart: number;
   fontSize: number;
   text: string;
-  cells: string[];
+  /** Trechos da linha separados por espaços largos, com posição horizontal (usado para tabelas). */
+  segments: LineSegment[];
   isMonospace: boolean;
   isBoldLike: boolean;
+}
+
+function itemWidthOf(item: RawPdfTextItem): number {
+  const fontSize = item.height > 0 ? item.height : 12;
+  return item.width > 0 ? item.width : item.str.length * fontSize * 0.48;
+}
+
+interface ColumnSplit {
+  gutterLeft: number;
+  gutterRight: number;
+}
+
+/**
+ * Detecta uma calha vertical vazia entre duas colunas de texto corrido.
+ * Retorna null para páginas de uma coluna ou quando o "vão" parece ser de uma tabela.
+ */
+function detectTwoColumnSplit(items: RawPdfTextItem[]): ColumnSplit | null {
+  if (items.length < 8) return null;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (const item of items) {
+    minX = Math.min(minX, item.x);
+    maxX = Math.max(maxX, item.x + itemWidthOf(item));
+  }
+  const pageWidth = maxX - minX;
+  if (!(pageWidth > 150)) return null;
+
+  const BIN = 2;
+  const binCount = Math.ceil(pageWidth / BIN) + 1;
+  const coverage = new Array<number>(binCount).fill(0);
+  for (const item of items) {
+    const b0 = Math.max(0, Math.floor((item.x - minX) / BIN));
+    const b1 = Math.min(binCount - 1, Math.floor((item.x + itemWidthOf(item) - minX) / BIN));
+    for (let b = b0; b <= b1; b += 1) coverage[b] += 1;
+  }
+
+  // Itens que atravessam a calha (título, cabeçalho, número de página) são tolerados.
+  const allowedCrossings = Math.max(2, Math.floor(items.length * 0.06));
+  const searchStart = Math.floor((pageWidth * 0.3) / BIN);
+  const searchEnd = Math.ceil((pageWidth * 0.7) / BIN);
+
+  let bestStart = -1;
+  let bestLen = 0;
+  let runStart = -1;
+  for (let b = searchStart; b <= searchEnd + 1; b += 1) {
+    const empty = b <= searchEnd && coverage[b] <= allowedCrossings;
+    if (empty && runStart < 0) runStart = b;
+    if (!empty && runStart >= 0) {
+      const len = b - runStart;
+      if (len > bestLen) {
+        bestLen = len;
+        bestStart = runStart;
+      }
+      runStart = -1;
+    }
+  }
+  if (bestLen * BIN < 8) return null;
+
+  const gutterLeft = minX + bestStart * BIN;
+  const gutterRight = minX + (bestStart + bestLen) * BIN;
+
+  const left = items.filter((i) => i.x + itemWidthOf(i) <= gutterLeft + BIN);
+  const right = items.filter((i) => i.x >= gutterRight - BIN);
+
+  // Cada coluna precisa parecer texto corrido, não a coluna de uma tabela.
+  const looksLikeProseColumn = (col: RawPdfTextItem[], colStart: number, colEnd: number) => {
+    const rowsByY = new Map<number, { chars: number; maxX: number }>();
+    for (const item of col) {
+      const key = Math.round(item.y / 3);
+      const row = rowsByY.get(key) ?? { chars: 0, maxX: -Infinity };
+      row.chars += item.str.trim().length;
+      row.maxX = Math.max(row.maxX, item.x + itemWidthOf(item));
+      rowsByY.set(key, row);
+    }
+    const rows = [...rowsByY.values()];
+    if (rows.length < 3) return false;
+    const colWidth = colEnd - colStart;
+    if (colWidth < pageWidth * 0.25) return false;
+    const avgChars = rows.reduce((s, r) => s + r.chars, 0) / rows.length;
+    // Texto justificado ou alinhado à esquerda: boa parte das linhas chega perto da borda da coluna.
+    const fullRows = rows.filter((r) => r.maxX >= colEnd - colWidth * 0.15).length;
+    return avgChars >= 25 && fullRows / rows.length >= 0.4;
+  };
+
+  const leftEnd = Math.max(...left.map((i) => i.x + itemWidthOf(i)), -Infinity);
+  const rightEnd = Math.max(...right.map((i) => i.x + itemWidthOf(i)), -Infinity);
+  if (!looksLikeProseColumn(left, minX, leftEnd)) return null;
+  if (!looksLikeProseColumn(right, gutterRight, rightEnd)) return null;
+
+  return { gutterLeft, gutterRight };
+}
+
+/**
+ * Ordena os itens da página em grupos de leitura: em páginas de duas colunas,
+ * a coluna esquerda inteira vem antes da direita, e elementos de largura total
+ * (título, resumo, cabeçalho) ficam na posição vertical em que aparecem.
+ */
+function splitIntoReadingGroups(items: RawPdfTextItem[]): RawPdfTextItem[][] {
+  const split = detectTwoColumnSplit(items);
+  if (!split) return [items];
+
+  const mid = (split.gutterLeft + split.gutterRight) / 2;
+  const spanning: RawPdfTextItem[] = [];
+  const left: RawPdfTextItem[] = [];
+  const right: RawPdfTextItem[] = [];
+  for (const item of items) {
+    const x1 = item.x + itemWidthOf(item);
+    if (item.x < mid && x1 > mid) spanning.push(item);
+    else if (x1 <= mid) left.push(item);
+    else right.push(item);
+  }
+
+  // Agrupa os itens de largura total em faixas horizontais (de cima para baixo).
+  const spanRows: RawPdfTextItem[][] = [];
+  for (const item of [...spanning].sort((a, b) => b.y - a.y)) {
+    const last = spanRows[spanRows.length - 1];
+    const tol = Math.max(2.5, (item.height || 10) * 0.45);
+    if (last && Math.abs(last[0].y - item.y) <= tol) last.push(item);
+    else spanRows.push([item]);
+  }
+
+  const groups: RawPdfTextItem[][] = [];
+  let remainingLeft = left;
+  let remainingRight = right;
+  for (const row of spanRows) {
+    const rowY = Math.min(...row.map((i) => i.y));
+    const tol = Math.max(2.5, (row[0].height || 10) * 0.45);
+    const leftAbove = remainingLeft.filter((i) => i.y > rowY + tol);
+    const rightAbove = remainingRight.filter((i) => i.y > rowY + tol);
+    if (leftAbove.length) groups.push(leftAbove);
+    if (rightAbove.length) groups.push(rightAbove);
+    remainingLeft = remainingLeft.filter((i) => i.y <= rowY + tol);
+    remainingRight = remainingRight.filter((i) => i.y <= rowY + tol);
+    groups.push(row);
+  }
+  if (remainingLeft.length) groups.push(remainingLeft);
+  if (remainingRight.length) groups.push(remainingRight);
+  return groups;
 }
 
 const STANDALONE_PAGE_NUMBER_RE =
@@ -71,6 +217,28 @@ function reconstructPageLines(page: RawPdfPage): ReconstructedLine[] {
   const rawItems = page.items.filter((item) => item.str && item.str.trim().length > 0);
   if (rawItems.length === 0) return [];
 
+  const styles = page.styles ?? {};
+  const lines = splitIntoReadingGroups(rawItems).flatMap((group) =>
+    groupItemsIntoLines(group, styles)
+  );
+
+  // Filter obvious standalone page numbers at the very top or bottom of multi-page PDFs
+  if (lines.length >= 3) {
+    if (STANDALONE_PAGE_NUMBER_RE.test(lines[0].text)) {
+      lines.shift();
+    }
+    if (lines.length >= 2 && STANDALONE_PAGE_NUMBER_RE.test(lines[lines.length - 1].text)) {
+      lines.pop();
+    }
+  }
+
+  return lines;
+}
+
+function groupItemsIntoLines(
+  rawItems: RawPdfTextItem[],
+  styles: Record<string, { fontFamily?: string }>
+): ReconstructedLine[] {
   // Sort top-to-bottom (higher y first in PDF coordinate space), then left-to-right
   const sorted = [...rawItems].sort((a, b) => {
     const tol = Math.max(2, Math.min(a.height || 10, b.height || 10) * 0.45);
@@ -98,14 +266,13 @@ function reconstructPageLines(page: RawPdfPage): ReconstructedLine[] {
   }
 
   const lines: ReconstructedLine[] = [];
-  const styles = page.styles ?? {};
 
   for (const row of rows) {
     row.sort((a, b) => a.x - b.x);
 
     let fullText = '';
-    const cells: string[] = [];
-    let currentCell = '';
+    const segments: LineSegment[] = [];
+    let current: LineSegment | null = null;
 
     let prevEndX: number | null = null;
     let totalHeight = 0;
@@ -118,6 +285,7 @@ function reconstructPageLines(page: RawPdfPage): ReconstructedLine[] {
       const text = item.str;
       const trimmedLen = text.trim().length;
       const itemFontSize = item.height > 0 ? item.height : 12;
+      const itemEnd = item.x + itemWidthOf(item);
 
       if (trimmedLen > 0) {
         totalHeight += itemFontSize * trimmedLen;
@@ -132,40 +300,34 @@ function reconstructPageLines(page: RawPdfPage): ReconstructedLine[] {
         }
       }
 
-      if (prevEndX !== null) {
+      if (prevEndX !== null && current) {
         const gap = item.x - prevEndX;
-        const avgCharW = itemFontSize * 0.48;
-        const columnGapThreshold = Math.max(18, avgCharW * 4.5);
+        // Um espaço bem maior que o de palavra (≈ 2 espaços) separa possíveis células.
+        // Se é tabela ou não, quem decide é o alinhamento entre linhas (detectTableAt).
+        const segmentGapThreshold = Math.max(6, itemFontSize * 0.75);
         const spaceGapThreshold = Math.max(1.2, itemFontSize * 0.18);
 
-        if (gap >= columnGapThreshold && currentCell.trim().length > 0 && trimmedLen > 0) {
-          cells.push(currentCell.trim());
-          currentCell = text.trimStart();
-          fullText += '  ' + text.trimStart();
-        } else if (
-          gap >= spaceGapThreshold &&
-          fullText.length > 0 &&
-          !fullText.endsWith(' ') &&
-          !text.startsWith(' ')
-        ) {
-          fullText += ' ' + text;
-          currentCell += ' ' + text;
+        if (gap >= segmentGapThreshold && trimmedLen > 0) {
+          segments.push(current);
+          current = { text: text.trim(), x0: item.x, x1: itemEnd };
+          fullText += ' ' + text.trimStart();
         } else {
-          fullText += text;
-          currentCell += text;
+          const needsSpace =
+            gap >= spaceGapThreshold && !fullText.endsWith(' ') && !text.startsWith(' ');
+          fullText += (needsSpace ? ' ' : '') + text;
+          current.text = (current.text + (needsSpace ? ' ' : '') + text).trim();
+          current.x1 = Math.max(current.x1, itemEnd);
         }
       } else {
         fullText += text;
-        currentCell += text;
+        current = { text: text.trim(), x0: item.x, x1: itemEnd };
       }
 
-      const itemWidth =
-        item.width > 0 ? item.width : text.length * itemFontSize * 0.48;
-      prevEndX = item.x + itemWidth;
+      prevEndX = itemEnd;
     }
 
-    if (currentCell.trim().length > 0) {
-      cells.push(currentCell.trim());
+    if (current && current.text.trim().length > 0) {
+      segments.push(current);
     }
 
     const cleanedText = fullText.replace(/\s+/g, ' ').trim();
@@ -176,20 +338,10 @@ function reconstructPageLines(page: RawPdfPage): ReconstructedLine[] {
       xStart: row[0].x,
       fontSize: heightWeight > 0 ? totalHeight / heightWeight : 12,
       text: cleanedText,
-      cells,
+      segments: segments.map((s) => ({ ...s, text: s.text.replace(/\s+/g, ' ').trim() })),
       isMonospace: totalChars > 0 && monoChars / totalChars >= 0.7,
       isBoldLike: totalChars > 0 && boldChars / totalChars >= 0.7,
     });
-  }
-
-  // Filter obvious standalone page numbers at the very top or bottom of multi-page PDFs
-  if (lines.length >= 3) {
-    if (STANDALONE_PAGE_NUMBER_RE.test(lines[0].text)) {
-      lines.shift();
-    }
-    if (lines.length >= 2 && STANDALONE_PAGE_NUMBER_RE.test(lines[lines.length - 1].text)) {
-      lines.pop();
-    }
   }
 
   return lines;
@@ -271,11 +423,84 @@ function formatGfmTable(rows: string[][]): string {
   return [header, separator, ...body].join('\n');
 }
 
-function isLikelyTableLine(line: ReconstructedLine): boolean {
-  if (line.cells.length < 2 || line.cells.length > 10) return false;
+function isTableCandidateLine(line: ReconstructedLine): boolean {
+  if (line.segments.length < 2 || line.segments.length > 10) return false;
   // Avoid TOC entries with dot leaders like "1.1 Contexto ......... 14"
   if (/\.{4,}/.test(line.text)) return false;
   return true;
+}
+
+/**
+ * Tenta montar uma tabela a partir da linha `start`. Só aceita quando os trechos
+ * de 2+ linhas consecutivas caem nas mesmas faixas horizontais (colunas). Texto
+ * corrido não passa: as posições das palavras variam e as faixas se fundem numa só.
+ */
+function detectTableAt(
+  lines: ReconstructedLine[],
+  start: number
+): { rows: string[][]; endIndex: number } | null {
+  let end = start;
+  while (end < lines.length && isTableCandidateLine(lines[end])) {
+    if (end > start) {
+      const gap = lines[end - 1].y - lines[end].y;
+      if (gap < 0 || gap > Math.max(lines[end - 1].fontSize * 3, 30)) break;
+    }
+    end += 1;
+  }
+
+  for (let stop = end; stop - start >= 2; stop -= 1) {
+    const block = lines.slice(start, stop);
+    const intervals = block
+      .flatMap((l) => l.segments.map((seg) => ({ x0: seg.x0, x1: seg.x1 })))
+      .sort((p, q) => p.x0 - q.x0);
+
+    const columns: { x0: number; x1: number }[] = [];
+    for (const iv of intervals) {
+      const last = columns[columns.length - 1];
+      if (last && iv.x0 <= last.x1 + 2) last.x1 = Math.max(last.x1, iv.x1);
+      else columns.push({ ...iv });
+    }
+    if (columns.length < 2 || columns.length > 10) continue;
+
+    // Texto justificado esticado: os espaços entre palavras de uma mesma linha são
+    // todos iguais. Em tabela, a largura das células varia e os vãos diferem.
+    const justifiedLines = block.filter((l) => {
+      if (l.segments.length < 3) return false;
+      const gaps = l.segments.slice(1).map((seg, k) => seg.x0 - l.segments[k].x1);
+      return Math.max(...gaps) - Math.min(...gaps) <= 1.5;
+    }).length;
+    if (justifiedLines > 0 && justifiedLines >= block.length / 2) continue;
+
+    const rows: string[][] = [];
+    let valid = true;
+    for (const line of block) {
+      const row = new Array<string>(columns.length).fill('');
+      const used = new Set<number>();
+      for (const seg of line.segments) {
+        const col = columns.findIndex((c) => seg.x0 >= c.x0 - 0.5 && seg.x0 <= c.x1 + 0.5);
+        if (col < 0) {
+          valid = false;
+          break;
+        }
+        row[col] = row[col] ? `${row[col]} ${seg.text}` : seg.text;
+        used.add(col);
+      }
+      if (!valid || used.size < 2) {
+        valid = false;
+        break;
+      }
+      rows.push(row);
+    }
+    if (!valid) continue;
+
+    // Células longas indicam texto corrido (ex.: duas colunas de página não detectadas), não tabela.
+    const cells = rows.flat().filter(Boolean);
+    const avgCellLength = cells.reduce((sum, c) => sum + c.length, 0) / cells.length;
+    if (avgCellLength > 40) continue;
+
+    return { rows, endIndex: stop };
+  }
+  return null;
 }
 
 export function extractMarkdownFromPdfPages(
@@ -323,20 +548,14 @@ export function extractMarkdownFromPdfPages(
       }
 
       // 2. Contiguous multi-column table block (requires 2+ consecutive multi-cell lines)
-      if (
-        isLikelyTableLine(curr) &&
-        i + 1 < lines.length &&
-        isLikelyTableLine(lines[i + 1])
-      ) {
-        const tableRows: string[][] = [];
-        while (i < lines.length && isLikelyTableLine(lines[i])) {
-          tableRows.push(lines[i].cells);
-          i += 1;
-        }
+      const table = detectTableAt(lines, i);
+      if (table) {
+        const tableRows = table.rows;
+        i = table.endIndex;
         if (options.preserveTables) {
           blocks.push(formatGfmTable(tableRows));
         } else {
-          blocks.push(tableRows.map((r) => `- ${r.join(' — ')}`).join('\n'));
+          blocks.push(tableRows.map((r) => `- ${r.filter(Boolean).join(' — ')}`).join('\n'));
         }
         continue;
       }
@@ -344,8 +563,26 @@ export function extractMarkdownFromPdfPages(
       // 3. Headings
       const headingPrefix = detectHeadingPrefix(curr, bodyFontSize);
       if (headingPrefix) {
-        blocks.push(`${headingPrefix}${curr.text}`);
+        // Título quebrado em várias linhas (mesmo nível, linhas coladas) vira um título só.
+        const headingParts = [curr.text];
+        let prevHeading = curr;
         i += 1;
+        while (i < lines.length) {
+          const next = lines[i];
+          const gap = prevHeading.y - next.y;
+          if (
+            detectHeadingPrefix(next, bodyFontSize) !== headingPrefix ||
+            Math.abs(next.fontSize - prevHeading.fontSize) > 0.5 ||
+            gap <= 0 ||
+            gap > prevHeading.fontSize * 1.6
+          ) {
+            break;
+          }
+          headingParts.push(next.text);
+          prevHeading = next;
+          i += 1;
+        }
+        blocks.push(`${headingPrefix}${mergeParagraphLines(headingParts)}`);
         continue;
       }
 
@@ -377,13 +614,7 @@ export function extractMarkdownFromPdfPages(
         if (options.extractCodeAndMath && next.isMonospace) break;
         if (detectHeadingPrefix(next, bodyFontSize)) break;
         if (normalizeListItem(next.text)) break;
-        if (
-          isLikelyTableLine(next) &&
-          i + 1 < lines.length &&
-          isLikelyTableLine(lines[i + 1])
-        ) {
-          break;
-        }
+        if (detectTableAt(lines, i)) break;
 
         const verticalGap = prevLine.y - next.y;
         const maxSameParaGap = Math.max(prevLine.fontSize * 1.85, 22);
